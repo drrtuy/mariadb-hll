@@ -6,7 +6,7 @@ on:
       - main
       - foundry
     tags:
-      - "v*"
+      - "*"
 
   pull_request:
   workflow_dispatch:
@@ -46,7 +46,50 @@ jobs:
     with:
       mariadb_versions: |
         13.2
-      package_formats: deb tgz
+      package_formats: deb rpm tgz
       test_suites: type_hll
       parallel: "4"
+      almalinux_version: "10"
       allow_partial_release: true
+
+  release-non-v-tag:
+    name: Publish GitHub Release
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/') && !startsWith(github.ref, 'refs/tags/v') && needs.build.result == 'success' }}
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - name: Download all packages
+        uses: actions/download-artifact@v8
+        with:
+          path: release-assets
+          merge-multiple: true
+          pattern: mariadb-plugin-*
+
+      - name: Verify release assets
+        run: |
+          set -euo pipefail
+          cd release-assets
+          ls -l
+          packages=$(find . -maxdepth 1 -type f ! -name '*.sha256' | wc -l)
+          checksums=$(find . -maxdepth 1 -type f -name '*.sha256' | wc -l)
+          (( packages > 0 )) || { echo '::error::No package was downloaded'; exit 1; }
+          (( packages == checksums )) || { echo "::error::Found $packages packages but $checksums checksum files"; exit 1; }
+          for checksum in *.sha256; do
+            sha256sum --check -- "$checksum"
+          done
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; uploading assets"
+            gh release upload "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" --clobber
+          else
+            gh release create "$TAG" release-assets/* --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "$TAG" --generate-notes
+          fi
