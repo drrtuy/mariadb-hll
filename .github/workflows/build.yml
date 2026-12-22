@@ -1,0 +1,52 @@
+name: Build and package HLL plugin
+
+on:
+  push:
+    branches:
+      - main
+      - foundry
+    tags:
+      - "v*"
+
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unit-tests:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the MariaDB SDK
+        run: |
+          set -euo pipefail
+          sudo tee /etc/apt/sources.list.d/mariadb.sources >/dev/null <<'EOF'
+          Types: deb
+          URIs: https://mirror.mariadb.org/repo/13.2/ubuntu
+          Suites: noble
+          Components: main
+          Trusted: yes
+          EOF
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y -- libmariadb-dev libcrypt-dev cmake g++ make dpkg-dev lsb-release
+      - name: Build and run HLL unit tests
+        run: |
+          set -euo pipefail
+          cmake -S . -B build -DDEB=1 -DWITH_UNIT_TESTS=ON -DHLL_WERROR=ON
+          cmake --build build --target hll-t --parallel "$(nproc)"
+          ./build/hll-t
+
+  build:
+    needs: unit-tests
+    uses: lefred/mariadb-plugin-ci/.github/workflows/build-plugin-new.yml@v1
+    with:
+      mariadb_versions: |
+        13.2
+      package_formats: deb tgz
+      test_suites: type_hll
+      parallel: "4"
+      allow_partial_release: true

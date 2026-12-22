@@ -23,7 +23,7 @@
 #include <cmath>
 
 #define XXH_INLINE_ALL
-#include "../../mysys/xxhash.h"
+#include "xxhash.h"
 
 static constexpr uint64 HLL_HASH_SEED_V1= 0;
 

@@ -1,0 +1,7 @@
+/build/
+/build-package/
+/compile_commands.json
+/.cache/
+/.claude/
+# Written to the source dir by the MariaDB plugin SDK on configure
+/mariadb-plugin-*.yml
