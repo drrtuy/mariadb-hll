@@ -1,32 +1,60 @@
-# HLL — HyperLogLog data type and functions for MariaDB
+The `type_hll` plugin adds approximate distinct counting to MariaDB: a column type `HLL` that stores a HyperLogLog sketch, plus aggregate and scalar functions to build, merge and read those sketches.
 
-The `type_hll` plugin adds approximate distinct counting to MariaDB. It registers a column type `HLL` that stores a HyperLogLog sketch, plus aggregate and scalar functions to build, merge and read those sketches.
+A sketch summarizes the set of distinct values of a column in at most 12 KiB. Store one sketch per group — per day, per customer, per region — and later merge them to get the distinct count of any union, without rescanning the raw rows. Counts are exact up to 256 distinct values, then a HyperLogLog estimate with a standard error of `1.04/√16384 ≈ 0.81%` (precision `p = 14`, fixed). Hashing is deterministic, so statement-based replication rebuilds identical sketches on replicas.
 
-A sketch summarizes the set of distinct values of a column in at most 12 KiB. Instead of rescanning raw events for every report, you store one sketch per group — per day, per customer, per region — and later merge them to get the distinct count of any union. The merge is commutative, associative and idempotent at the byte level: `HLL_BUILD_AGG` over a full set is byte-for-byte identical to `HLL_UNION_AGG` over sketches of any partition of its rows.
+For the design story, see the blog post: [What MariaDB's plugin API can carry: the HyperLogLog case](https://mariadb.org/what-mariadbs-plugin-api-can-carry-the-hyperloglog-case/).
 
-Counts are exact up to 256 distinct values, then a HyperLogLog estimate with a standard error of `1.04/√16384 ≈ 0.81%` (precision `p = 14`, fixed). Hashing is deterministic (XXH3‑64, fixed seed and canonical input encoding), so statement‑based replication rebuilds identical sketches on replicas.
-
-For the design story and what the plugin API makes possible, see the blog post: [What MariaDB's plugin API can carry: the HyperLogLog case](https://mariadb.org/what-mariadbs-plugin-api-can-carry-the-hyperloglog-case/).
-
-## Installation
-
-Manually:
+# INSTALL
 
 ```sql
-INSTALL SONAME 'type_hll';
+MariaDB > INSTALL SONAME 'type_hll';
 ```
 
-Or using marina:
+Confirmation:
 
 ```sql
-SELECT marina_install('type_hll@community');
+MariaDB > SELECT plugin_name, plugin_type, plugin_library, plugin_description,
+plugin_author FROM information_schema.PLUGINS WHERE plugin_library LIKE 'type_hll.so';
++-----------------------+-----------+----------------+---------------------------------------+---------------+
+| plugin_name           | plugin_type | plugin_library | plugin_description                  | plugin_author |
++-----------------------+-----------+----------------+---------------------------------------+---------------+
+| hll                   | DATA TYPE | type_hll.so    | Data type HLL (HyperLogLog sketch)    | drrtuy        |
+| hll_empty             | FUNCTION  | type_hll.so    | Function HLL_EMPTY()                  | drrtuy        |
+| hll_cardinality       | FUNCTION  | type_hll.so    | Function HLL_CARDINALITY()            | drrtuy        |
+| hll_cardinality_round | FUNCTION  | type_hll.so    | Function HLL_CARDINALITY_ROUND()      | drrtuy        |
+| hll_union             | FUNCTION  | type_hll.so    | Function HLL_UNION()                  | drrtuy        |
+| hll_format_version    | FUNCTION  | type_hll.so    | Function HLL_FORMAT_VERSION()         | drrtuy        |
+| hll_info              | FUNCTION  | type_hll.so    | Function HLL_INFO()                   | drrtuy        |
+| hll_build_agg         | FUNCTION  | type_hll.so    | Aggregate function HLL_BUILD_AGG()    | drrtuy        |
+| hll_union_agg         | FUNCTION  | type_hll.so    | Aggregate function HLL_UNION_AGG()    | drrtuy        |
++-----------------------+-----------+----------------+---------------------------------------+---------------+
+9 rows in set (0.002 sec)
 ```
 
-One shared library registers the `HLL` data type and all functions below.
+# USAGE
 
-## Usage
+Basic usage — a daily rollup table that stores one sketch per day:
 
-### The `HLL` data type
+```sql
+CREATE TABLE visits (day DATE, user_id BIGINT);
+
+-- One sketch per day
+CREATE TABLE daily_users AS
+  SELECT day, HLL_BUILD_AGG(user_id) AS users
+    FROM visits GROUP BY day;
+
+-- Distinct users per day
+SELECT day, HLL_CARDINALITY_ROUND(users) FROM daily_users;
+
+-- Distinct users over a whole month, from the stored sketches only
+SELECT HLL_CARDINALITY_ROUND(HLL_UNION_AGG(users))
+  FROM daily_users
+ WHERE day BETWEEN '2026-10-01' AND '2026-10-31';
+```
+
+The result of `HLL_BUILD_AGG` over all rows is byte-for-byte identical to `HLL_UNION_AGG` over sketches of any partition of these rows.
+
+## The `HLL` data type
 
 A column of type `HLL` stores one sketch. It has no length or character set attributes, and its implicit default value is `HLL_EMPTY()`.
 
@@ -43,24 +71,22 @@ CREATE TABLE daily_users (
 - Clients receive the raw bytes as a binary string with the extended type name `hll`. For a lossless logical dump use `mariadb-dump --hex-blob`.
 - `HLL` is opaque: comparison, `MIN`/`MAX`/`GREATEST`, arithmetic, `SUM`/`AVG`, numeric or temporal `CAST`, and indexes of any kind are rejected.
 
-### Aggregate functions
+## Aggregate functions
 
-#### HLL_BUILD_AGG(expr)
+### HLL_BUILD_AGG(expr)
 
 Hashes the values of `expr` and builds a sketch (`HLL NOT NULL`). `NULL` inputs are skipped; an empty or all-`NULL` input gives `HLL_EMPTY()`, never `NULL`.
 
 ```sql
--- One sketch per day
 INSERT INTO daily_users
 SELECT day, HLL_BUILD_AGG(user_id) FROM visits GROUP BY day;
 ```
 
-#### HLL_UNION_AGG(hll)
+### HLL_UNION_AGG(hll)
 
 Merges stored sketches into one (`HLL NOT NULL`). `NULL` sketches are skipped.
 
 ```sql
--- Distinct users over a whole month, from the stored sketches only
 SELECT HLL_CARDINALITY_ROUND(HLL_UNION_AGG(users))
   FROM daily_users
  WHERE day BETWEEN '2026-10-01' AND '2026-10-31';
@@ -84,11 +110,11 @@ SELECT day,
 
 `HLL_BUILD_AGG(DISTINCT expr)` is allowed and gives the same sketch as `HLL_BUILD_AGG(expr)`. `HLL_UNION_AGG(DISTINCT ...)` is not supported.
 
-### Scalar functions
+## Scalar functions
 
 Arguments of the scalar functions (and of `HLL_UNION_AGG`) can be `HLL`, `NULL` or a binary string — binary strings are needed because user variables and statement parameters do not keep the `HLL` type. The bytes are always validated; numbers, text and temporal values are rejected.
 
-#### HLL_EMPTY()
+### HLL_EMPTY()
 
 Returns an empty sketch (`HLL`, one byte `0x11`).
 
@@ -97,7 +123,7 @@ SELECT HLL_CARDINALITY(HLL_EMPTY());
 -- 0
 ```
 
-#### HLL_UNION(a, b)
+### HLL_UNION(a, b)
 
 Merges two sketches (`HLL`). Returns `NULL` if either argument is `NULL`.
 
@@ -108,7 +134,7 @@ SELECT HLL_CARDINALITY(HLL_UNION(
   FROM visits;
 ```
 
-#### HLL_CARDINALITY(hll)
+### HLL_CARDINALITY(hll)
 
 Exact or estimated distinct count as `DOUBLE`. Returns `NULL` for a `NULL` argument.
 
@@ -117,7 +143,7 @@ SELECT HLL_CARDINALITY((SELECT HLL_BUILD_AGG(n) FROM (SELECT 1 n UNION SELECT 2 
 -- 3
 ```
 
-#### HLL_CARDINALITY_ROUND(hll)
+### HLL_CARDINALITY_ROUND(hll)
 
 Nearest integer distinct count as `BIGINT UNSIGNED`: `floor(HLL_CARDINALITY(hll) + 0.5)`.
 
@@ -126,7 +152,7 @@ SELECT HLL_CARDINALITY_ROUND(users) FROM daily_users WHERE day = '2026-10-01';
 -- 41234
 ```
 
-#### HLL_INFO(hll)
+### HLL_INFO(hll)
 
 Human-readable summary (`VARCHAR(64)`), one of:
 
@@ -141,7 +167,7 @@ SELECT HLL_INFO(HLL_BUILD_AGG(user_id)) FROM visits;
 -- version=1 representation=FULL zero_registers=16115
 ```
 
-#### HLL_FORMAT_VERSION(hll)
+### HLL_FORMAT_VERSION(hll)
 
 Version of the stored format as `INT` (currently `1`). Returns `NULL` for a `NULL` argument.
 
@@ -150,7 +176,7 @@ SELECT HLL_FORMAT_VERSION(users) FROM daily_users LIMIT 1;
 -- 1
 ```
 
-### Supported input types of `HLL_BUILD_AGG`
+## Supported input types of `HLL_BUILD_AGG`
 
 | SQL type | Notes |
 |---|---|
@@ -165,24 +191,3 @@ Each type domain has its own tag in the hash input. The same SQL value in differ
 ```sql
 SELECT HLL_BUILD_AGG(CAST(email AS BINARY)) FROM users;
 ```
-
-### Example: daily rollup and monthly distinct count
-
-```sql
-CREATE TABLE visits (day DATE, user_id BIGINT);
-
--- One sketch per day
-CREATE TABLE daily_users AS
-  SELECT day, HLL_BUILD_AGG(user_id) AS users
-    FROM visits GROUP BY day;
-
--- Distinct users per day
-SELECT day, HLL_CARDINALITY_ROUND(users) FROM daily_users;
-
--- Distinct users over a whole month, from the stored sketches only
-SELECT HLL_CARDINALITY_ROUND(HLL_UNION_AGG(users))
-  FROM daily_users
- WHERE day BETWEEN '2026-10-01' AND '2026-10-31';
-```
-
-The result of `HLL_BUILD_AGG` over all rows is byte-for-byte identical to `HLL_UNION_AGG` over sketches of any partition of these rows.
